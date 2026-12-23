@@ -2,6 +2,7 @@ using Apps.Strapi.Events.Models;
 using Apps.Strapi.Models.Responses;
 using Apps.Strapi.Utils;
 using Blackbird.Applications.SDK.Blueprints;
+using Blackbird.Applications.Sdk.Common;
 using Blackbird.Applications.Sdk.Common.Invocation;
 using Blackbird.Applications.Sdk.Common.Polling;
 using Newtonsoft.Json.Linq;
@@ -12,31 +13,37 @@ namespace Apps.Strapi.Events;
 [PollingEventList("Content")]
 public class ContentPollingList(InvocationContext invocationContext) : Invocable(invocationContext)
 {
-    [PollingEvent("On content created or updated", Description = "Polling event that periodically checks for new new or updated content. If the new or updated content is found, it will be returned as a list of content items.")]
-    [BlueprintEventDefinition(BlueprintEvent.ContentCreatedOrUpdatedMultiple)]
-    public async Task<PollingEventResponse<DateMemory, PollingSearchContentResponse>> OnContentCreatedOrUpdatedAsync(
+    private const string PollingDateFormat = "yyyy-MM-ddTHH:mm:ss.fffZ";
+
+    [PollingEvent("On content created or updated", Description = "Periodically checks for new or updated content. Each content item starts its own flight."), MultipleEvents]
+    [BlueprintEventDefinition(BlueprintEvent.ContentCreatedOrUpdated)]
+    public async Task<PollingEventResponse<DateMemory, List<PollingDocumentResponse>>> OnContentCreatedOrUpdatedAsync(
         PollingEventRequest<DateMemory> request,
         [PollingEventParameter] ContentFilters contentRequest)
     {
-        return await ProcessPollingRequest(request, contentRequest, (apiRequest, lastPollingTime) =>
+        return await ProcessPollingRequest(request, contentRequest, (apiRequest, from, to) =>
         {
-            apiRequest.AddQueryParameter("filters[$or][0][createdAt][$gte]", lastPollingTime.ToString("yyyy-MM-ddTHH:mm:ssZ"));
-            apiRequest.AddQueryParameter("filters[$or][1][updatedAt][$gte]", lastPollingTime.ToString("yyyy-MM-ddTHH:mm:ssZ"));
+            apiRequest.AddQueryParameter("filters[$or][0][createdAt][$gte]", from);
+            apiRequest.AddQueryParameter("filters[$or][1][updatedAt][$gte]", from);
+            apiRequest.AddQueryParameter("filters[updatedAt][$lt]", to);
         });
     }
 
-    [PollingEvent("On content published", Description = "Polling event that periodically checks for newly published content. If newly published content is found, it will be returned as a list of content items.")]
-    public async Task<PollingEventResponse<DateMemory, PollingSearchContentResponse>> OnContentPublishedAsync(PollingEventRequest<DateMemory> request,
+    [PollingEvent("On content published", Description = "Periodically checks for newly published content. Each content item starts its own flight."), MultipleEvents]
+    public async Task<PollingEventResponse<DateMemory, List<PollingDocumentResponse>>> OnContentPublishedAsync(PollingEventRequest<DateMemory> request,
         [PollingEventParameter] ContentFilters contentRequest)
     {
-        return await ProcessPollingRequest(request, contentRequest, (apiRequest, lastPollingTime) =>
-            apiRequest.AddQueryParameter("filters[$or][0][publishedAt][$gte]", lastPollingTime.ToString("yyyy-MM-ddTHH:mm:ssZ")));
+        return await ProcessPollingRequest(request, contentRequest, (apiRequest, from, to) =>
+        {
+            apiRequest.AddQueryParameter("filters[$or][0][publishedAt][$gte]", from);
+            apiRequest.AddQueryParameter("filters[publishedAt][$lt]", to);
+        });
     }
 
-    private async Task<PollingEventResponse<DateMemory, PollingSearchContentResponse>> ProcessPollingRequest(
+    private async Task<PollingEventResponse<DateMemory, List<PollingDocumentResponse>>> ProcessPollingRequest(
         PollingEventRequest<DateMemory> request,
         ContentFilters contentRequest,
-        Action<RestRequest, DateTime> addFilters)
+        Action<RestRequest, string, string> addTimeFilters)
     {
         if (request.Memory == null)
         {
@@ -51,13 +58,18 @@ public class ContentPollingList(InvocationContext invocationContext) : Invocable
             };
         }
 
+        // Each poll covers [last polling time, polling time), so an item cannot be returned by two polls.
+        var pollingTime = DateTime.UtcNow;
+        var from = request.Memory.LastPollingTime.ToString(PollingDateFormat);
+        var to = pollingTime.ToString(PollingDateFormat);
+
         var contentList = new List<PollingDocumentResponse>();
         foreach (var contentTypeId in contentRequest.ContentTypeIds)
         {
             try
             {
                 var apiRequest = BuildBaseApiRequest(contentTypeId, contentRequest);
-                addFilters.Invoke(apiRequest, request.Memory.LastPollingTime);
+                addTimeFilters.Invoke(apiRequest, from, to);
 
                 var result = await Client.PaginateAsync<JObject>(apiRequest);
                 var currentContentList = result.ToContentListResponse(contentTypeId);
@@ -73,13 +85,17 @@ public class ContentPollingList(InvocationContext invocationContext) : Invocable
             }
         }
 
+        contentList = contentList
+            .DistinctBy(content => (content.ContentTypeId, content.ContentId, content.Locale))
+            .ToList();
+
         return new()
         {
-            Result = new(contentList),
+            Result = contentList,
             FlyBird = contentList.Count > 0,
             Memory = new DateMemory
             {
-                LastPollingTime = DateTime.UtcNow
+                LastPollingTime = pollingTime
             }
         };
     }

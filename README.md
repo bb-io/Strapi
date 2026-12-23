@@ -59,8 +59,8 @@ Before you connect your Strapi instance to Blackbird, make sure you have the fol
 
 ## Events
 
-- **On content created or updated**: Polling event that periodically checks for new or updated content. Returns a list of content items if new or updated content is found.
-- **On content published**: Polling event that periodically checks for newly published content. Returns a list of content items if newly published content is found.
+- **On content created or updated**: Periodically checks for new or updated content. Each content item starts its own flight.
+- **On content published**: Periodically checks for newly published content. Each content item starts its own flight.
 
 ## Example
 
